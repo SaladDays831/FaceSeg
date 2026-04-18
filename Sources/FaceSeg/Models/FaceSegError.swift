@@ -1,21 +1,18 @@
 import Foundation
 
-public enum FaceSegError {
+public enum FaceSegError: Error, LocalizedError, Sendable {
     case imageConversionFailed
-    case visionRequestFailed(visionErrorDescription: String)
-    case observationMissingData
-    case drawFacesInBoxesFailed(reason: String)
-    
-    public var errorString: String {
+    case visionRequestFailed(description: String)
+    case renderingFailed
+
+    public var errorDescription: String? {
         switch self {
         case .imageConversionFailed:
-            return "Failed to convert provided UIImage to CGImage"
-        case let .visionRequestFailed(error):
-            return "VNRequest failed. Can't get VNFaceObservation array. \(error)"
-        case .observationMissingData:
-            return "VNFaceObservation is missing the data needed to build a facePath"
-        case let .drawFacesInBoxesFailed(reason):
-            return "drawFacesInBoundingBoxes() error: \(reason)"
+            return "Failed to convert the provided UIImage to CGImage."
+        case .visionRequestFailed(let description):
+            return "Vision request failed: \(description)"
+        case .renderingFailed:
+            return "Failed to render a segmented face image."
         }
     }
 }

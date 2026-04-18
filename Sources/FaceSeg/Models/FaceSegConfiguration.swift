@@ -1,12 +1,25 @@
-import Foundation
+import CoreGraphics
 
-public class FaceSegConfiguration {
-    
-    public init() {}
-    
-    public var drawDebugImage = false
-    public var drawFacesImage = false
-    public var drawCutoutFacesImage = false
-    public var drawFacesInBoundingBoxes = false
-    public var faceInBoundingBoxImageHeight: CGFloat = 512
+public struct FaceSegConfiguration: Sendable {
+    public var drawDebugImage: Bool
+    public var drawFacesImage: Bool
+    public var drawCutoutFacesImage: Bool
+    public var drawFacesInBoundingBoxes: Bool
+
+    /// Side length (width == height) of each image in `facesInBoundingBoxes`.
+    public var faceInBoundingBoxSize: CGFloat
+
+    public init(
+        drawDebugImage: Bool = false,
+        drawFacesImage: Bool = false,
+        drawCutoutFacesImage: Bool = false,
+        drawFacesInBoundingBoxes: Bool = false,
+        faceInBoundingBoxSize: CGFloat = 512
+    ) {
+        self.drawDebugImage = drawDebugImage
+        self.drawFacesImage = drawFacesImage
+        self.drawCutoutFacesImage = drawCutoutFacesImage
+        self.drawFacesInBoundingBoxes = drawFacesInBoundingBoxes
+        self.faceInBoundingBoxSize = faceInBoundingBoxSize
+    }
 }

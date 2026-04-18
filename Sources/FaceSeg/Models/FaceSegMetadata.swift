@@ -1,15 +1,18 @@
-import UIKit
+import CoreGraphics
 
-public struct FaceSegMetadata {
-    /// Number of detected faces
+/// `facePaths` holds `CGPath` references, which are not Sendable in the standard library.
+/// They are built once inside `FaceSeg.segment(_:)` and never mutated afterward, so the
+/// struct is safe to pass across isolation boundaries — hence `@unchecked Sendable`.
+public struct FaceSegMetadata: @unchecked Sendable {
+    /// Number of successfully processed faces.
     public let faceCount: Int
-    
-    /// Array of CGRects around the detected faces
+
+    /// Pixel-space bounding box for each processed face.
     public let boundingBoxes: [CGRect]
-    
-    /// Array containing the landmark point coordinates for each detected face
+
+    /// Landmark point coordinates (image space) for each processed face.
     public let landmarks: [[CGPoint]]
-    
-    /// Array of UIBezierPaths used to draw/segment the faces
-    public let facePaths: [UIBezierPath]
+
+    /// Smoothed segmentation path for each processed face. Wrap in `UIBezierPath(cgPath:)` for UIKit drawing.
+    public let facePaths: [CGPath]
 }
