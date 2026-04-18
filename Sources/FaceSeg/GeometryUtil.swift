@@ -39,6 +39,13 @@ enum GeometryUtil {
         return box
     }
 
+    /// Picks the face-normalized point furthest from the face's horizontal center (x = 0.5).
+    /// Used to find the outer tip of an eyebrow region without depending on Vision's
+    /// undocumented intra-region point ordering.
+    static func outerTip(in points: [CGPoint]) -> CGPoint? {
+        points.max(by: { abs($0.x - 0.5) < abs($1.x - 0.5) })
+    }
+
     /// Converts a landmark point (normalized within a face's bounding box) into image pixel coordinates.
     static func convertFacePoint(_ point: CGPoint, faceBoundingBox: CGRect, imageSize: CGSize) -> CGPoint {
         let w = faceBoundingBox.size.width * imageSize.width

@@ -53,6 +53,30 @@ struct GeometryUtilTests {
         let result = GeometryUtil.convertFacePoint(CGPoint(x: 0.5, y: 0.5), faceBoundingBox: face, imageSize: imageSize)
         #expect(result == CGPoint(x: 30, y: 40))
     }
+
+    @Test("outerTip picks the point furthest from x = 0.5")
+    func outerTipPicksFurthestFromCenter() {
+        // Simulated eyebrow region on the left side of the face: outer tip has x ≈ 0.1.
+        let leftBrow = [
+            CGPoint(x: 0.30, y: 0.65),
+            CGPoint(x: 0.22, y: 0.67),
+            CGPoint(x: 0.10, y: 0.70)
+        ]
+        #expect(GeometryUtil.outerTip(in: leftBrow) == CGPoint(x: 0.10, y: 0.70))
+
+        // Simulated right-side eyebrow: outer tip has x ≈ 0.9.
+        let rightBrow = [
+            CGPoint(x: 0.70, y: 0.65),
+            CGPoint(x: 0.78, y: 0.67),
+            CGPoint(x: 0.90, y: 0.70)
+        ]
+        #expect(GeometryUtil.outerTip(in: rightBrow) == CGPoint(x: 0.90, y: 0.70))
+    }
+
+    @Test("outerTip returns nil for empty input")
+    func outerTipEmpty() {
+        #expect(GeometryUtil.outerTip(in: []) == nil)
+    }
 }
 
 @Suite("SmoothBezierPathBuilder")
@@ -110,7 +134,7 @@ struct SmoothBezierPathBuilderTests {
 @Suite("FaceSegConfiguration")
 struct FaceSegConfigurationTests {
 
-    @Test("defaults are all-off with 512 bounding-box size")
+    @Test("defaults are all-off with 512 bounding-box size and no quality floor")
     func defaults() {
         let config = FaceSegConfiguration()
         #expect(config.drawDebugImage == false)
@@ -118,13 +142,19 @@ struct FaceSegConfigurationTests {
         #expect(config.drawCutoutFacesImage == false)
         #expect(config.drawFacesInBoundingBoxes == false)
         #expect(config.faceInBoundingBoxSize == 512)
+        #expect(config.minimumFaceCaptureQuality == nil)
     }
 
     @Test("memberwise init overrides only the specified fields")
     func memberwiseInit() {
-        let config = FaceSegConfiguration(drawFacesImage: true, faceInBoundingBoxSize: 256)
+        let config = FaceSegConfiguration(
+            drawFacesImage: true,
+            faceInBoundingBoxSize: 256,
+            minimumFaceCaptureQuality: 0.4
+        )
         #expect(config.drawFacesImage == true)
         #expect(config.faceInBoundingBoxSize == 256)
+        #expect(config.minimumFaceCaptureQuality == 0.4)
         #expect(config.drawDebugImage == false)
         #expect(config.drawCutoutFacesImage == false)
         #expect(config.drawFacesInBoundingBoxes == false)

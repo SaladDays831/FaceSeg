@@ -12,7 +12,13 @@ public struct FaceSeg: Sendable {
     @concurrent
     public func segment(_ image: UIImage) async throws -> FaceSegResult {
         try Task.checkCancellation()
-        let observations = try makeObservations(from: image)
+        let rawObservations = try makeObservations(from: image)
+        let observations: [VNFaceObservation]
+        if let threshold = configuration.minimumFaceCaptureQuality {
+            observations = rawObservations.filter { ($0.faceCaptureQuality ?? 1) >= threshold }
+        } else {
+            observations = rawObservations
+        }
         guard !observations.isEmpty else { return .noFaces() }
 
         try Task.checkCancellation()
@@ -94,13 +100,41 @@ public struct FaceSeg: Sendable {
 
     private func landmarkPoints(for face: VNFaceObservation, image: UIImage) -> [CGPoint]? {
         guard let contour = face.landmarks?.faceContour,
-              let firstContourPoint = contour.normalizedPoints.first,
-              let lastContourPoint = contour.normalizedPoints.last,
-              let leftEyebrow = face.landmarks?.leftEyebrow?.normalizedPoints.first,
-              let rightEyebrow = face.landmarks?.rightEyebrow?.normalizedPoints.first
+              contour.pointCount >= 2,
+              let leftBrowRegion = face.landmarks?.leftEyebrow,
+              let rightBrowRegion = face.landmarks?.rightEyebrow,
+              let leftBrowOuter = GeometryUtil.outerTip(in: leftBrowRegion.normalizedPoints),
+              let rightBrowOuter = GeometryUtil.outerTip(in: rightBrowRegion.normalizedPoints)
         else {
             return nil
         }
+
+        // Pair each chin endpoint with the eyebrow tip on the same image side (by x).
+        // This removes the original code's dependence on Vision's undocumented point ordering.
+        let firstContour = contour.normalizedPoints[0]
+        let lastContour = contour.normalizedPoints[contour.pointCount - 1]
+        let (leftContourEnd, rightContourEnd) = firstContour.x <= lastContour.x
+            ? (firstContour, lastContour)
+            : (lastContour, firstContour)
+        let (leftBrowTip, rightBrowTip) = leftBrowOuter.x <= rightBrowOuter.x
+            ? (leftBrowOuter, rightBrowOuter)
+            : (rightBrowOuter, leftBrowOuter)
+
+        // Forehead synthesis: reflect each chin endpoint through its eyebrow tip
+        // to get two side control points, plus a midpoint reflected through the
+        // midpoint of the eyebrows. Three control points keep the forehead arc
+        // balanced under head tilt (the old two-point version went lopsided).
+        let leftForehead = GeometryUtil.reflect(leftContourEnd, through: leftBrowTip)
+        let rightForehead = GeometryUtil.reflect(rightContourEnd, through: rightBrowTip)
+        let chinMid = CGPoint(
+            x: (leftContourEnd.x + rightContourEnd.x) / 2,
+            y: (leftContourEnd.y + rightContourEnd.y) / 2
+        )
+        let browMid = CGPoint(
+            x: (leftBrowTip.x + rightBrowTip.x) / 2,
+            y: (leftBrowTip.y + rightBrowTip.y) / 2
+        )
+        let midForehead = GeometryUtil.reflect(chinMid, through: browMid)
 
         var points: [CGPoint] = []
         for i in 0..<contour.pointCount {
@@ -109,14 +143,18 @@ public struct FaceSeg: Sendable {
             )
         }
 
-        let leftControlRaw = GeometryUtil.reflect(lastContourPoint, through: leftEyebrow)
-        let rightControlRaw = GeometryUtil.reflect(firstContourPoint, through: rightEyebrow)
+        // After the last contour point, traverse the forehead back to first.
+        // Start with the forehead control on the same side as the last contour endpoint
+        // so the curve joins smoothly.
+        let foreheadSequence: [CGPoint] = lastContour.x <= firstContour.x
+            ? [leftForehead, midForehead, rightForehead]
+            : [rightForehead, midForehead, leftForehead]
 
-        let leftControl = GeometryUtil.convertFacePoint(leftControlRaw, faceBoundingBox: face.boundingBox, imageSize: image.size)
-        let rightControl = GeometryUtil.convertFacePoint(rightControlRaw, faceBoundingBox: face.boundingBox, imageSize: image.size)
-        let firstInImage = GeometryUtil.convertFacePoint(firstContourPoint, faceBoundingBox: face.boundingBox, imageSize: image.size)
+        for raw in foreheadSequence {
+            points.append(GeometryUtil.convertFacePoint(raw, faceBoundingBox: face.boundingBox, imageSize: image.size))
+        }
+        points.append(GeometryUtil.convertFacePoint(firstContour, faceBoundingBox: face.boundingBox, imageSize: image.size))
 
-        points.append(contentsOf: [leftControl, rightControl, firstInImage])
         return points
     }
 
