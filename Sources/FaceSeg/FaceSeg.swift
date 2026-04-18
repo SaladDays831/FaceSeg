@@ -9,6 +9,7 @@ public struct FaceSeg: Sendable {
         self.configuration = configuration
     }
 
+    @concurrent
     public func segment(_ image: UIImage) async throws -> FaceSegResult {
         try Task.checkCancellation()
         let observations = try makeObservations(from: image)
