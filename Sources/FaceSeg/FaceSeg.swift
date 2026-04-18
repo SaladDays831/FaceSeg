@@ -1,388 +1,297 @@
 import UIKit
 import Vision
 
-public protocol FaceSegDelegate: AnyObject {
-    func didFinishProcessing(_ result: FaceSegResult)
-    func didFinishWithError(_ error: FaceSegError)
-}
+public struct FaceSeg: Sendable {
 
-public class FaceSeg {
-        
-    public var configuration = FaceSegConfiguration()
-    
-    public weak var delegate: FaceSegDelegate?
-    
-    public init() {}
-    
-    // MARK: - Public
-    
-    public func process(_ image: UIImage) {
-        getObservations(from: image) { observations in
-            let landmarks = self.getFaceLandmarkPoints(faces: observations, image: image)
-            let paths = self.createCurves(from: landmarks)
-            let boundingBoxes = observations.map({ self.convertBoundingBoxToImageCoordinates($0.boundingBox, image: image) })
-            
-            let metadata = FaceSegMetadata(faceCount: observations.count,
-                                           boundingBoxes: boundingBoxes,
-                                           landmarks: landmarks,
-                                           facePaths: paths)
-            
-            var debugImage: UIImage?
-            if self.configuration.drawDebugImage {
-                debugImage = self.drawDebugImage(boxes: boundingBoxes, paths: paths, landmarks: landmarks, image: image)
-            }
-            
-            var onlyFacesImage: UIImage?
-            if self.configuration.drawFacesImage {
-                onlyFacesImage = self.drawOnlyFaces(facePaths: paths, image: image)
-            }
-            
-            var cutoutFacesImage: UIImage?
-            if self.configuration.drawCutoutFacesImage {
-                cutoutFacesImage = self.drawImageWithoutFaces(facePaths: paths, image: image)
-            }
-            
-            var facesInBoxes: [UIImage]?
-            if self.configuration.drawFacesInBoundingBoxes {
-                facesInBoxes = self.drawFacesInBoundingBoxes(observations: observations, facePaths: paths, image: image)
-            }
-            
-            let result = FaceSegResult(metadata: metadata,
-                                       debugImage: debugImage,
-                                       facesImage: onlyFacesImage,
-                                       cutoutFacesImage: cutoutFacesImage,
-                                       facesInBoundingBoxes: facesInBoxes)
-            
-            self.delegate?.didFinishProcessing(result)
-        }
+    public let configuration: FaceSegConfiguration
+
+    public init(configuration: FaceSegConfiguration = .init()) {
+        self.configuration = configuration
     }
-    
-    // MARK: -  Private
 
-    private func getObservations(from image: UIImage, completion: @escaping (([VNFaceObservation]) -> Void)) {
+    @concurrent
+    public func segment(_ image: UIImage) async throws -> FaceSegResult {
+        try Task.checkCancellation()
+        let rawObservations = try makeObservations(from: image)
+        let observations: [VNFaceObservation]
+        if let threshold = configuration.minimumFaceCaptureQuality {
+            observations = rawObservations.filter { ($0.faceCaptureQuality ?? 1) >= threshold }
+        } else {
+            observations = rawObservations
+        }
+        guard !observations.isEmpty else { return .noFaces() }
+
+        try Task.checkCancellation()
+        let faces = observations.compactMap { observation -> ProcessedFace? in
+            guard let landmarks = landmarkPoints(for: observation, image: image) else { return nil }
+            let box = GeometryUtil.convertBoundingBox(observation.boundingBox, imageSize: image.size)
+            let path = buildCGPath(from: landmarks)
+            return ProcessedFace(boundingBox: box, landmarks: landmarks, path: path)
+        }
+
+        let metadata = FaceSegMetadata(
+            faceCount: faces.count,
+            boundingBoxes: faces.map(\.boundingBox),
+            landmarks: faces.map(\.landmarks),
+            facePaths: faces.map(\.path)
+        )
+
+        try Task.checkCancellation()
+        let debugImage = configuration.drawDebugImage ? drawDebugImage(faces: faces, image: image) : nil
+
+        try Task.checkCancellation()
+        let facesImage = configuration.drawFacesImage ? drawOnlyFaces(paths: faces.map(\.path), image: image) : nil
+
+        try Task.checkCancellation()
+        let cutoutImage = configuration.drawCutoutFacesImage ? drawImageWithoutFaces(paths: faces.map(\.path), image: image) : nil
+
+        try Task.checkCancellation()
+        let facesInBoxes = configuration.drawFacesInBoundingBoxes ? try drawFacesInBoundingBoxes(faces: faces, image: image) : nil
+
+        return FaceSegResult(
+            metadata: metadata,
+            debugImage: debugImage,
+            facesImage: facesImage,
+            cutoutFacesImage: cutoutImage,
+            facesInBoundingBoxes: facesInBoxes
+        )
+    }
+
+    // MARK: - Vision
+
+    private func makeObservations(from image: UIImage) throws -> [VNFaceObservation] {
         guard let cgImage = image.cgImage else {
-            delegate?.didFinishWithError(.imageConversionFailed)
-            return
+            throw FaceSegError.imageConversionFailed
         }
-        
-        let requestHandler = VNImageRequestHandler(cgImage: cgImage,
-                                                   orientation: getCGImageOrientation(from: image.imageOrientation),
-                                                   options: [:])
-        
-        let request = VNDetectFaceLandmarksRequest { request, error in
-            guard let observations = request.results as? [VNFaceObservation] else {
-                self.delegate?.didFinishWithError(.visionRequestFailed(visionErrorDescription: error?.localizedDescription ?? "Unknown"))
-                return
-            }
-            guard !observations.isEmpty else {
-                self.delegate?.didFinishProcessing(FaceSegResult.noFaces())
-                return
-            }
-            completion(observations)
-        }
-        
-        
-        #if targetEnvironment(simulator)
-            print("""
-                Running on simulator, this will cause incorrect results.
-                Please refer to this forum post:
-                https://developer.apple.com/forums/thread/690605
-            """)
-            request.usesCPUOnly = true
-        #endif
-        
-        do {
-            try requestHandler.perform([request])
-        } catch {
-            self.delegate?.didFinishWithError(.visionRequestFailed(visionErrorDescription: error.localizedDescription))
-        }
-    }
-    
-    private func getCGImageOrientation(from imageOrientation: UIImage.Orientation) -> CGImagePropertyOrientation {
-        /*
-         let kCGImagePropertyOrientationUp: UInt32 = 1
-         let kCGImagePropertyOrientationUpMirrored: UInt32 = 2
-         let kCGImagePropertyOrientationDown: UInt32 = 3
-         let kCGImagePropertyOrientationDownMirrored: UInt32 = 4
-         let kCGImagePropertyOrientationLeft: UInt32 = 5
-         let kCGImagePropertyOrientationLeftMirrored: UInt32 = 6
-         let kCGImagePropertyOrientationRight: UInt32 = 7
-         let kCGImagePropertyOrientationRightMirrored: UInt32 = 8
-         */
-        
-        var orientation: Int32 = 0
-        switch imageOrientation {
-        case .up:
-            orientation = 1
-        case .right:
-            orientation = 6
-        case .down:
-            orientation = 3
-        case .left:
-            orientation = 8
-        default:
-            orientation = 1
-        }
-        
-        return CGImagePropertyOrientation(rawValue: CGImagePropertyOrientation.RawValue(orientation)) ?? .up
-    }
-    
-    /// Returns an array of `FacePointArray`'s  (`[CGPoint]`)  that correspond to detected faces on the image
-    private func getFaceLandmarkPoints(faces: [VNFaceObservation], image: UIImage) -> [[CGPoint]] {
-        var resultFaceData: [[CGPoint]] = []
-                
-        for face in faces {
-            var points: [CGPoint] = []
-            
-            // Face contour
-            if let landmark = face.landmarks?.faceContour {
-                for i in 0..<landmark.pointCount { // last point is 0,0
-                    let point = convertFacePointToImageCoordinates(landmark.normalizedPoints[i], face: face, image: image)
-                    points.append(point)
-                }
-            }
 
-            guard
-                let lastFacePointRaw = face.landmarks?.faceContour?.normalizedPoints.last,
-                let firstFacePointRaw = face.landmarks?.faceContour?.normalizedPoints.first,
-                let leftEyebrowEdgePointRaw = face.landmarks?.leftEyebrow?.normalizedPoints[0],
-                let rightEyebrowEdgePointRaw = face.landmarks?.rightEyebrow?.normalizedPoints[0]
-            else {
-                delegate?.didFinishWithError(.observationMissingData)
-                return []
+        #if targetEnvironment(simulator)
+        print("""
+            FaceSeg: running on simulator. Vision face landmark detection is broken on the simulator \
+            since iOS 15 — results will be incorrect. See https://developer.apple.com/forums/thread/690605
+            """)
+        #endif
+
+        let orientation = GeometryUtil.cgImagePropertyOrientation(from: image.imageOrientation)
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+
+        var observations: [VNFaceObservation] = []
+        var callbackError: Error?
+        let request = VNDetectFaceLandmarksRequest { request, error in
+            if let error {
+                callbackError = error
+                return
             }
-            
-            let lastFacePoint = convertFacePointToImageCoordinates(lastFacePointRaw, face: face, image: image)
-            let firstFacePoint = convertFacePointToImageCoordinates(firstFacePointRaw, face: face, image: image)
-            
-            let leftEyebrowEdgePointRaised = pointAlongLine(pointA: lastFacePointRaw, pointB: leftEyebrowEdgePointRaw)
-            let rightEyebrowEdgePointRaised = pointAlongLine(pointA: firstFacePointRaw, pointB: rightEyebrowEdgePointRaw)
-            
-            let leftEyebrowControlPoint = convertFacePointToImageCoordinates(leftEyebrowEdgePointRaised, face: face, image: image)
-            let rightEyebrowControlPoint = convertFacePointToImageCoordinates(rightEyebrowEdgePointRaised, face: face, image: image)
-            
-            // TODO: Add a point in the middle of the forehead. Between the eyebrows + raised. Not sure I need this, tilted faces will have problems
-            
-            let topFacePartPoints = [leftEyebrowControlPoint, rightEyebrowControlPoint, firstFacePoint]
-            points.append(contentsOf: topFacePartPoints)
-            
-            resultFaceData.append(points)
+            observations = (request.results as? [VNFaceObservation]) ?? []
         }
-        
-        return resultFaceData
-    }
-    
-    /// Builds a smooth `UIBezierPath` using `addQuadCurve`/`addCurve` for each entry in the `data` array
-    private func createCurves(from data: [[CGPoint]]) -> [UIBezierPath] {
-        var paths: [UIBezierPath] = []
-        
-        for facePoints in data {
-            let pathBuilder = SmoothBezierPathBuilder()
-            pathBuilder.contractionFactor = 0.5
-            let path = pathBuilder.buildPath(through: facePoints)
-            paths.append(path)
+
+        do {
+            try handler.perform([request])
+        } catch {
+            throw FaceSegError.visionRequestFailed(description: error.localizedDescription)
         }
-        
-        return paths
+
+        if let callbackError {
+            throw FaceSegError.visionRequestFailed(description: callbackError.localizedDescription)
+        }
+        return observations
     }
-    
+
+    // MARK: - Landmarks & paths
+
+    private func landmarkPoints(for face: VNFaceObservation, image: UIImage) -> [CGPoint]? {
+        guard let contour = face.landmarks?.faceContour,
+              contour.pointCount >= 2,
+              let leftBrowRegion = face.landmarks?.leftEyebrow,
+              let rightBrowRegion = face.landmarks?.rightEyebrow,
+              let leftBrowOuter = GeometryUtil.outerTip(in: leftBrowRegion.normalizedPoints),
+              let rightBrowOuter = GeometryUtil.outerTip(in: rightBrowRegion.normalizedPoints)
+        else {
+            return nil
+        }
+
+        // Pair each chin endpoint with the eyebrow tip on the same image side (by x).
+        // This removes the original code's dependence on Vision's undocumented point ordering.
+        let firstContour = contour.normalizedPoints[0]
+        let lastContour = contour.normalizedPoints[contour.pointCount - 1]
+        let (leftContourEnd, rightContourEnd) = firstContour.x <= lastContour.x
+            ? (firstContour, lastContour)
+            : (lastContour, firstContour)
+        let (leftBrowTip, rightBrowTip) = leftBrowOuter.x <= rightBrowOuter.x
+            ? (leftBrowOuter, rightBrowOuter)
+            : (rightBrowOuter, leftBrowOuter)
+
+        // Forehead synthesis: reflect each chin endpoint through its eyebrow tip
+        // to get two side control points, plus a midpoint reflected through the
+        // midpoint of the eyebrows. Three control points keep the forehead arc
+        // balanced under head tilt (the old two-point version went lopsided).
+        let leftForehead = GeometryUtil.reflect(leftContourEnd, through: leftBrowTip)
+        let rightForehead = GeometryUtil.reflect(rightContourEnd, through: rightBrowTip)
+        let chinMid = CGPoint(
+            x: (leftContourEnd.x + rightContourEnd.x) / 2,
+            y: (leftContourEnd.y + rightContourEnd.y) / 2
+        )
+        let browMid = CGPoint(
+            x: (leftBrowTip.x + rightBrowTip.x) / 2,
+            y: (leftBrowTip.y + rightBrowTip.y) / 2
+        )
+        let midForehead = GeometryUtil.reflect(chinMid, through: browMid)
+
+        var points: [CGPoint] = []
+        for i in 0..<contour.pointCount {
+            points.append(
+                GeometryUtil.convertFacePoint(contour.normalizedPoints[i], faceBoundingBox: face.boundingBox, imageSize: image.size)
+            )
+        }
+
+        // After the last contour point, traverse the forehead back to first.
+        // Start with the forehead control on the same side as the last contour endpoint
+        // so the curve joins smoothly.
+        let foreheadSequence: [CGPoint] = lastContour.x <= firstContour.x
+            ? [leftForehead, midForehead, rightForehead]
+            : [rightForehead, midForehead, leftForehead]
+
+        for raw in foreheadSequence {
+            points.append(GeometryUtil.convertFacePoint(raw, faceBoundingBox: face.boundingBox, imageSize: image.size))
+        }
+        points.append(GeometryUtil.convertFacePoint(firstContour, faceBoundingBox: face.boundingBox, imageSize: image.size))
+
+        return points
+    }
+
+    private func buildCGPath(from points: [CGPoint]) -> CGPath {
+        let builder = SmoothBezierPathBuilder()
+        builder.contractionFactor = 0.5
+        return builder.buildPath(through: points).cgPath
+    }
+
     // MARK: - Drawing
-    
-    private func drawDebugImage(boxes: [CGRect], paths: [UIBezierPath], landmarks: [[CGPoint]], image: UIImage) -> UIImage? {
-        let renderer = UIGraphicsImageRenderer(size: image.size)
-        
-        let finalImage = renderer.image { context in
+
+    private func makeRenderer(size: CGSize, scale: CGFloat) -> UIGraphicsImageRenderer {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        return UIGraphicsImageRenderer(size: size, format: format)
+    }
+
+    private func drawDebugImage(faces: [ProcessedFace], image: UIImage) -> UIImage {
+        let renderer = makeRenderer(size: image.size, scale: image.scale)
+
+        return renderer.image { context in
             image.draw(in: CGRect(origin: .zero, size: image.size))
-            
+
             var lineWidths: [CGFloat] = []
-            
-            // Draw the boxes before applying the context transformation, as the rects are already adjusted
-            for box in boxes {
-                context.cgContext.addRect(box)
+
+            for face in faces {
+                context.cgContext.addRect(face.boundingBox)
                 context.cgContext.setStrokeColor(UIColor.red.cgColor)
-                let lineWidth = getStrokeLineWidth(for: box)
+                let lineWidth = strokeLineWidth(for: face.boundingBox)
                 lineWidths.append(lineWidth)
                 context.cgContext.setLineWidth(lineWidth)
                 context.cgContext.drawPath(using: .stroke)
             }
-            
+
             context.cgContext.translateBy(x: 0, y: image.size.height)
             context.cgContext.scaleBy(x: 1.0, y: -1.0)
-            
-            for (i, path) in paths.enumerated() {
-                context.cgContext.addPath(path.cgPath)
+
+            for (i, face) in faces.enumerated() {
+                context.cgContext.addPath(face.path)
                 context.cgContext.setStrokeColor(UIColor.systemPink.cgColor)
                 context.cgContext.setLineWidth(lineWidths[i])
                 context.cgContext.drawPath(using: .stroke)
             }
-            
-            for (i, landmarkArray) in landmarks.enumerated() {
+
+            for (i, face) in faces.enumerated() {
                 let radius = lineWidths[i]
-                for point in landmarkArray {
-                    context.cgContext.setFillColor(UIColor.green.cgColor)
-                    context.cgContext.addEllipse(in: CGRect(x: point.x - radius,
-                                                            y: point.y - radius,
-                                                            width: radius * 2,
-                                                            height: radius * 2))
+                context.cgContext.setFillColor(UIColor.green.cgColor)
+                for point in face.landmarks {
+                    context.cgContext.addEllipse(in: CGRect(
+                        x: point.x - radius, y: point.y - radius,
+                        width: radius * 2, height: radius * 2
+                    ))
                     context.cgContext.drawPath(using: .fill)
                 }
             }
         }
-        
-        return finalImage
     }
-    
-    private func drawDots(_ dots: [CGPoint], on image: UIImage) -> UIImage? {
-        let renderer = UIGraphicsImageRenderer(size: image.size)
-        
-        let finalImage = renderer.image { context in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
-            
-            context.cgContext.translateBy(x: 0, y: image.size.height)
-            context.cgContext.scaleBy(x: 1.0, y: -1.0)
-            
-            let radius: CGFloat = 8.0
-            
-            for dot in dots {
-                context.cgContext.setFillColor(UIColor.systemPink.cgColor)
-                context.cgContext.addEllipse(in: CGRect(x: dot.x - radius, y: dot.y - radius, width: radius * 2, height: radius * 2))
-                context.cgContext.drawPath(using: .fill)
-            }
-        }
-        
-        return finalImage
-    }
-    
-    private func drawOnlyFaces(facePaths: [UIBezierPath], image: UIImage) -> UIImage? {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = image.scale
-        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
-        
-        let finalImage = renderer.image { context in
+
+    private func drawOnlyFaces(paths: [CGPath], image: UIImage) -> UIImage {
+        let renderer = makeRenderer(size: image.size, scale: image.scale)
+
+        return renderer.image { context in
             image.draw(at: .zero)
-                    
+
             context.cgContext.translateBy(x: 0, y: image.size.height)
             context.cgContext.scaleBy(x: 1.0, y: -1.0)
-            
+
             context.cgContext.setBlendMode(.clear)
             context.cgContext.setFillColor(UIColor.clear.cgColor)
-            
-            context.cgContext.addRect(CGRect(x: 0, y: 0, width: image.size.width, height: image.size.height))
-            for path in facePaths {
-                context.cgContext.addPath(path.cgPath)
+
+            context.cgContext.addRect(CGRect(origin: .zero, size: image.size))
+            for path in paths {
+                context.cgContext.addPath(path)
             }
             context.cgContext.drawPath(using: .eoFill)
         }
-        
-        return finalImage
     }
-    
-    private func drawImageWithoutFaces(facePaths: [UIBezierPath], image: UIImage) -> UIImage? {
-        let renderer = UIGraphicsImageRenderer(size: image.size)
-        
-        let finalImage = renderer.image { context in
+
+    private func drawImageWithoutFaces(paths: [CGPath], image: UIImage) -> UIImage {
+        let renderer = makeRenderer(size: image.size, scale: image.scale)
+
+        return renderer.image { context in
             image.draw(at: .zero)
-            
+
             context.cgContext.translateBy(x: 0, y: image.size.height)
             context.cgContext.scaleBy(x: 1.0, y: -1.0)
-            
+
             context.cgContext.setBlendMode(.clear)
             context.cgContext.setFillColor(UIColor.clear.cgColor)
-            
-            for path in facePaths {
-                context.cgContext.addPath(path.cgPath)
+
+            for path in paths {
+                context.cgContext.addPath(path)
                 context.cgContext.fillPath()
             }
         }
-        
-        return finalImage
     }
-    
-    private func drawFacesInBoundingBoxes(observations: [VNFaceObservation], facePaths: [UIBezierPath], image: UIImage) -> [UIImage] {
-        guard observations.count == facePaths.count else {
-            delegate?.didFinishWithError(.drawFacesInBoxesFailed(reason: "Observation count doesn't match facePath count"))
-            return []
+
+    private func drawFacesInBoundingBoxes(faces: [ProcessedFace], image: UIImage) throws -> [UIImage] {
+        let onlyFacesImage = drawOnlyFaces(paths: faces.map(\.path), image: image)
+        guard let onlyFacesCG = onlyFacesImage.cgImage else {
+            throw FaceSegError.renderingFailed
         }
 
-        guard let onlyFacesImage = drawOnlyFaces(facePaths: facePaths, image: image) else {
-            delegate?.didFinishWithError(.drawFacesInBoxesFailed(reason: "Can't draw segmented faces image"))
-            return []
-        }
+        let targetSize = CGSize(
+            width: configuration.faceInBoundingBoxSize,
+            height: configuration.faceInBoundingBoxSize
+        )
 
-        var faceImages: [UIImage] = []
-            
-        observations.enumerated().forEach { i, obs in
-            let box = convertBoundingBoxToImageCoordinates(obs.boundingBox, image: image)
-            
-            let targetSize = CGSize(width: configuration.faceInBoundingBoxImageHeight,
-                                    height: configuration.faceInBoundingBoxImageHeight)
-            
-            let renderer = UIGraphicsImageRenderer(size: targetSize)
-            let finalImage = renderer.image { context in
+        return try faces.map { face in
+            let pixelBox = CGRect(
+                x: face.boundingBox.origin.x * image.scale,
+                y: face.boundingBox.origin.y * image.scale,
+                width: face.boundingBox.width * image.scale,
+                height: face.boundingBox.height * image.scale
+            )
+            guard let cropped = onlyFacesCG.cropping(to: pixelBox) else {
+                throw FaceSegError.renderingFailed
+            }
+
+            let renderer = makeRenderer(size: targetSize, scale: image.scale)
+            return renderer.image { context in
                 context.cgContext.translateBy(x: 0, y: targetSize.height)
                 context.cgContext.scaleBy(x: 1.0, y: -1.0)
-                
-                if let croppedImage = onlyFacesImage.cgImage?.cropping(to: box) {
-                    context.cgContext.draw(croppedImage, in: CGRect(origin: .zero, size: targetSize))
-                } else {
-                    delegate?.didFinishWithError(.drawFacesInBoxesFailed(reason: "Failed to crop segmented image to bounding box"))
-                }
+                context.cgContext.draw(cropped, in: CGRect(origin: .zero, size: targetSize))
             }
-            faceImages.append(finalImage)
         }
-
-        return faceImages
     }
-    
-    // MARK: - Utility
-    
-    /// Returns a siutable stroke line width to use with the debug image
-    private func getStrokeLineWidth(for box: CGRect) -> CGFloat {
+
+    private func strokeLineWidth(for box: CGRect) -> CGFloat {
         let refWidth: CGFloat = 530
         let refLineWidth: CGFloat = 10
         return box.height * refLineWidth / refWidth
     }
-    
-    /// Returns a new point by moving pointB away from pointA by their distance along the line connecting the two points
-    private func pointAlongLine(pointA: CGPoint, pointB: CGPoint) -> CGPoint {
-        let dx = pointA.x - pointB.x
-        let dy = pointA.y - pointB.y
+}
 
-        // distance between points A and B
-        let distance = sqrt(dx * dx + dy * dy)
-
-        // Normalize the direction vector
-        let normalizedDx = dx / distance
-        let normalizedDy = dy / distance
-
-        let newX = pointB.x - normalizedDx * distance
-        let newY = pointB.y - normalizedDy * distance
-
-        return CGPoint(x: newX, y: newY)
-    }
-    
-    /// Converts a given point from the coordinates of the faces' boundingBox to the coordinates on the image
-    private func convertFacePointToImageCoordinates(_ point: CGPoint, face: VNFaceObservation, image: UIImage) -> CGPoint {
-        let w = face.boundingBox.size.width * image.size.width
-        let h = face.boundingBox.size.height * image.size.height
-        let x = face.boundingBox.origin.x * image.size.width
-        let y = face.boundingBox.origin.y * image.size.height
-        
-        return CGPoint(x: x + CGFloat(point.x) * w, y: y + CGFloat(point.y) * h)
-    }
-    
-    private func convertBoundingBoxToImageCoordinates(_ boxRaw: CGRect, image: UIImage) -> CGRect {
-        var box = boxRaw
-        
-        // Convert from normalized to pixel coordinates
-        box.origin.x *= image.size.width
-        box.origin.y *= image.size.height
-        box.size.width *= image.size.width
-        box.size.height *= image.size.height
-
-        // Adjust the y-coordinate for the CGImage's coordinate space
-        box.origin.y = image.size.height - box.origin.y - box.height
-        
-        return box
-    }
+private struct ProcessedFace {
+    let boundingBox: CGRect
+    let landmarks: [CGPoint]
+    let path: CGPath
 }
